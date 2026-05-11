@@ -385,6 +385,12 @@ namespace Aimmy2
             }
 
             DisableAllFeatures();
+
+            // Tear down the AI loop FIRST. Otherwise the AI thread keeps pumping Dispatcher
+            // BeginInvoke calls (UpdateOverlay, UpdateFOV) into the FOV/DPW windows we're about
+            // to close, producing NRE/InvalidOperationException storms and a hung exit.
+            FileManager.AIManager?.Dispose();
+
             CloseWindows();
             CleanupDrivers();
 
@@ -396,7 +402,6 @@ namespace Aimmy2
                 settingsMenu.Dispose();
 
             SaveAllConfigurations();
-            FileManager.AIManager?.Dispose();
 
             // Clean up display manager
             DisplayManager.DisplayChanged -= OnDisplayChanged;
@@ -714,6 +719,9 @@ namespace Aimmy2
 
         private void HandleKeybindPressed(string bindingId)
         {
+            // Hook callbacks fire on the Win32 low-level hook thread. Touching WPF UI elements
+            // (DependencyProperty writes, BeginAnimation) from a non-UI thread throws
+            // InvalidOperationException. Dispatch the handler to the UI thread.
             var handlers = new Dictionary<string, Action>
             {
                 ["Model Switch Keybind"] = HandleModelSwitch,
@@ -721,7 +729,9 @@ namespace Aimmy2
                 ["Emergency Stop Keybind"] = HandleEmergencyStop
             };
 
-            handlers.GetValueOrDefault(bindingId)?.Invoke();
+            var handler = handlers.GetValueOrDefault(bindingId);
+            if (handler == null) return;
+            Application.Current?.Dispatcher.BeginInvoke(handler);
         }
 
         private void HandleKeybindReleased(string bindingId)
@@ -731,7 +741,9 @@ namespace Aimmy2
                 ["Dynamic FOV Keybind"] = () => ApplyDynamicFOV(false)
             };
 
-            handlers.GetValueOrDefault(bindingId)?.Invoke();
+            var handler = handlers.GetValueOrDefault(bindingId);
+            if (handler == null) return;
+            Application.Current?.Dispatcher.BeginInvoke(handler);
         }
 
         private void HandleModelSwitch()
@@ -1120,7 +1132,7 @@ namespace Aimmy2
                 uiManager.S_XOffsetPercent.Visibility = xPercentEnabled ? Visibility.Visible : Visibility.Collapsed;
         }
 
-        private void ApplySliderValues((string key, ASlider? slider, double defaultValue)[] configs, Dictionary<string, dynamic> source)
+        private void ApplySliderValues((string key, ASlider? slider, double defaultValue)[] configs, IDictionary<string, dynamic> source)
         {
             foreach (var (key, slider, defaultValue) in configs)
             {
@@ -1135,7 +1147,7 @@ namespace Aimmy2
             }
         }
 
-        private void ApplyDropdownValues((string key, ADropdown? dropdown, Dictionary<string, int> mappings)[] configs, Dictionary<string, dynamic> source)
+        private void ApplyDropdownValues((string key, ADropdown? dropdown, Dictionary<string, int> mappings)[] configs, IDictionary<string, dynamic> source)
         {
             foreach (var (key, dropdown, mappings) in configs)
             {

@@ -1,4 +1,4 @@
-﻿using Aimmy2.AILogic;
+using Aimmy2.AILogic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.CompilerServices;
@@ -117,62 +117,64 @@ namespace AILogic
                 // prevent gc from moving the array while we are using it
                 fixed (float* dest = result)
                 {
-                    float* rPtr = dest + rOffset; //pointers to the start of each channel
-                    float* gPtr = dest + gOffset; //variables are arranged in RGB but its actually BGR.
+                    float* rPtr = dest + rOffset;
+                    float* gPtr = dest + gOffset;
                     float* bPtr = dest + bOffset;
 
-                    // process rows in parallel (avoid creating 640 threads)
-                    Parallel.For(0, height, new ParallelOptions { MaxDegreeOfParallelism = 4 }, (y) =>
+                    // Capture for the closure; the local body is small and JIT inlines well.
+                    byte* basePtrLocal = basePtr;
+                    int strideLocal = stride;
+                    int widthLocal = width;
+
+                    void ProcessRow(int y)
                     {
-                        byte* row = basePtr + (long)y * stride;
-                        int rowStart = y * width;
+                        byte* p = basePtrLocal + (long)y * strideLocal;
+                        int rowStart = y * widthLocal;
                         int x = 0;
 
-                        int widthLimit = width - pixelsPerIteration + 1;
-                        // optimize for 4 pixels at a time
-                        // to remove loop overhead and (cache (?))
+                        int widthLimit = widthLocal - pixelsPerIteration + 1;
                         for (; x < widthLimit; x += pixelsPerIteration)
                         {
                             int baseIdx = rowStart + x;
-                            byte* p = row + (x * bytesPerPixel);
 
-                            // bgr(a) values
-                            // windows bitmap uses BGR order
-
-                            // process 1st pixel / pixel 0 (16bytes)
-                            bPtr[baseIdx] = _byteToFloatLut[p[0]];
-                            gPtr[baseIdx] = _byteToFloatLut[p[1]];
-                            rPtr[baseIdx] = _byteToFloatLut[p[2]];
-                            //alpha is ignored
-
-                            // pixel 1
+                            bPtr[baseIdx]     = _byteToFloatLut[p[0]];
+                            gPtr[baseIdx]     = _byteToFloatLut[p[1]];
+                            rPtr[baseIdx]     = _byteToFloatLut[p[2]];
                             bPtr[baseIdx + 1] = _byteToFloatLut[p[4]];
                             gPtr[baseIdx + 1] = _byteToFloatLut[p[5]];
                             rPtr[baseIdx + 1] = _byteToFloatLut[p[6]];
-                            // pixel 2
                             bPtr[baseIdx + 2] = _byteToFloatLut[p[8]];
                             gPtr[baseIdx + 2] = _byteToFloatLut[p[9]];
                             rPtr[baseIdx + 2] = _byteToFloatLut[p[10]];
-                            // pixel 3
                             bPtr[baseIdx + 3] = _byteToFloatLut[p[12]];
                             gPtr[baseIdx + 3] = _byteToFloatLut[p[13]];
                             rPtr[baseIdx + 3] = _byteToFloatLut[p[14]];
 
-                            p += 16; // move pointer 16 bytes forward (4 pixels * 4 bytes per pixel)
+                            p += 16;
                         }
 
-                        // handle the rest of the pixels when width is not divisible by 4
-                        for (; x < width; x++)
+                        for (; x < widthLocal; x++, p += 4)
                         {
                             int idx = rowStart + x;
-                            byte* p = row + (x * bytesPerPixel);
-
-                            // process by BGR(a) value like before
                             bPtr[idx] = _byteToFloatLut[p[0]];
                             gPtr[idx] = _byteToFloatLut[p[1]];
                             rPtr[idx] = _byteToFloatLut[p[2]];
                         }
-                    });
+                    }
+
+                    // Parallel.For has ~30-80 us of partitioner+dispatch overhead per call.
+                    // For small images (under 512px) the per-row work is so cheap (~1.5 us)
+                    // that the dispatch overhead exceeds the speedup AND the spawned tasks
+                    // contend with ONNX intra-op threads on the same pool. Gate by size.
+                    const int PARALLEL_SIZE_THRESHOLD = 512;
+                    if (height >= PARALLEL_SIZE_THRESHOLD)
+                    {
+                        Parallel.For(0, height, new ParallelOptions { MaxDegreeOfParallelism = 4 }, ProcessRow);
+                    }
+                    else
+                    {
+                        for (int y = 0; y < height; y++) ProcessRow(y);
+                    }
                 }
             }
             finally

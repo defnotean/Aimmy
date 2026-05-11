@@ -1,7 +1,6 @@
-﻿using Newtonsoft.Json;
+using Newtonsoft.Json;
 using Other;
 using System.IO;
-using MessageBox = System.Windows.MessageBox;
 
 namespace Class
 {
@@ -14,6 +13,7 @@ namespace Class
             {
                 "bin",
                 "bin\\configs",
+                "bin\\images",   // Fix: was missing, caused crash when Collect Data While Playing enabled
                 "bin\\labels",
                 "bin\\models"
             };
@@ -33,7 +33,7 @@ namespace Class
                 }
             }
         }
-        public static void WriteJSON(Dictionary<string, dynamic> dictionary, string path = "bin\\configs\\Default.cfg", string SuggestedModel = "", string ExtraStrings = "")
+        public static void WriteJSON(IDictionary<string, dynamic> dictionary, string path = "bin\\configs\\Default.cfg", string SuggestedModel = "", string ExtraStrings = "")
         {
             try
             {
@@ -51,16 +51,21 @@ namespace Class
                 }
 
                 string json = JsonConvert.SerializeObject(SavedJSONSettings, Formatting.Indented);
-                File.WriteAllText(path, json);
+
+                // Atomic write: serialize to a sibling .tmp first, then File.Move with overwrite.
+                // Prevents a half-written config from being read on next launch if the process
+                // dies (or the file is held open by a watcher/AV) between truncate and flush.
+                string tmpPath = path + ".tmp";
+                File.WriteAllText(tmpPath, json);
+                File.Move(tmpPath, path, overwrite: true);
             }
             catch (Exception ex)
             {
-                // Only show error if it's not a directory creation issue
-                MessageBox.Show($"Error writing JSON, please note:\n{ex}");
+                LogManager.Log(LogManager.LogLevel.Error, $"Error writing JSON: {ex.Message}", true);
             }
         }
 
-        public static void LoadJSON(Dictionary<string, dynamic> dictionary, string path = "bin\\configs\\Default.cfg", bool strict = true)
+        public static void LoadJSON(IDictionary<string, dynamic> dictionary, string path = "bin\\configs\\Default.cfg", bool strict = true)
         {
             try
             {
@@ -88,21 +93,42 @@ namespace Class
                     }
                     else if (!strict)
                     {
-                        dictionary.Add(key, value);
+                        dictionary[key] = value;
                     }
                 }
+
+                // Validate loaded values are within safe ranges
+                Aimmy2.Class.Dictionary.ValidateSettings();
             }
             catch (Exception ex)
             {
-                // If there's an error loading, try to recreate the file with defaults
+                // Log the actual cause BEFORE we overwrite the file — otherwise a single typo in a
+                // hand-edited config silently destroys the user's saved values with no breadcrumbs.
+                LogManager.Log(LogManager.LogLevel.Warning,
+                    $"Config load failed for {path}, preserving original and restoring defaults: {ex.Message}", true);
+
+                // Move the bad file aside so the user can recover.
+                try
+                {
+                    if (File.Exists(path))
+                    {
+                        string backup = $"{path}.broken-{DateTime.UtcNow:yyyyMMddHHmmss}";
+                        File.Move(path, backup, overwrite: true);
+                    }
+                }
+                catch
+                {
+                    // best effort
+                }
+
                 try
                 {
                     WriteJSON(dictionary, path);
                 }
                 catch
                 {
-                    // Only show error if we can't even create a default file
-                    MessageBox.Show("Error loading JSON, please note:\n" + ex.ToString());
+                    LogManager.Log(LogManager.LogLevel.Error,
+                        $"Error loading JSON and could not restore defaults: {ex.Message}", true);
                 }
             }
         }

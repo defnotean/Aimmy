@@ -1,4 +1,4 @@
-﻿using Aimmy2.Class;
+using Aimmy2.Class;
 using Other;
 using SharpGen.Runtime;
 using System.Drawing;
@@ -16,7 +16,6 @@ namespace AILogic
         #region Variables
         private string _currentCaptureMethod = ""; // Track current method
         private bool _directXFailedPermanently = false; // Track if DirectX failed with unsupported error
-        private bool _notificationShown = false; // Prevent spam notifications
 
         // Capturing
         public Bitmap? screenCaptureBitmap { get; private set; }
@@ -25,11 +24,15 @@ namespace AILogic
         private IDXGIOutputDuplication? _deskDuplication;
         private ID3D11Texture2D? _stagingTex;
 
-        // Frame caching for DirectX
-        private Bitmap? _cachedFrame;
-        private Rectangle _cachedFrameBounds;
-        private DateTime _lastFrameTime = DateTime.MinValue;
-        private readonly TimeSpan _frameCacheTimeout = TimeSpan.FromMilliseconds(15); // Adjust as needed
+        // Reused-buffer ownership tracking. ScreenGrab returns directXBitmap / screenCaptureBitmap
+        // directly without cloning — the caller MUST NOT dispose. On WaitTimeout / transient errors
+        // we return the same buffer (still holding the previous valid frame) if its bounds match
+        // the requested detectionBox; otherwise null. Old code was cloning + maintaining a separate
+        // cache bitmap; clones cost ~1.6MB allocation + memcpy per frame.
+        // (GDI path doesn't need validity tracking — CopyFromScreen always writes fresh data
+        // or throws, and the throw path exits ScreenGrab without returning a stale bitmap.)
+        private bool _directXBitmapValid = false;
+        private Rectangle _directXBitmapBounds;
 
 
         // Display change handling
@@ -40,10 +43,10 @@ namespace AILogic
         private int _consecutiveFailures = 0;
         private const int MAX_CONSECUTIVE_FAILURES = 5;
 
-        // stride matching
-        private bool _lastStrideMatch = true;
-        private int _lastSrcStride = 0;
-        private int _lastDstStride = 0;
+        // Display-reinit backoff — prevents retry storms when the monitor is unplugged or DXGI
+        // refuses to duplicate the desktop (UAC secure-desktop, RDP session start, etc).
+        private DateTime _lastDisplayInitAttempt = DateTime.MinValue;
+        private int _displayInitAttempts = 0;
 
         #endregion
         #region Handlers
@@ -55,13 +58,19 @@ namespace AILogic
 
         private void OnDisplayChanged(object? sender, DisplayChangedEventArgs e)
         {
+            // OnDisplayChanged runs on the threadpool ContinueWith from DisplayManager —
+            // NOT the AI thread. Disposing directXBitmap here while the AI thread is mid-
+            // BitmapToFloatArrayInPlace (which holds a borrowed reference and is calling
+            // LockBits on it) would either AV-fault or throw ArgumentException from GDI+.
+            // Just set the flag; HandlePendingDisplayChanges runs on the AI thread and
+            // disposes safely between iterations.
             lock (_displayLock)
             {
                 _displayChangesPending = true;
                 _consecutiveFailures = 0;
-                DisposeDxgiResources();
+                _directXBitmapValid = false; // stop serving the soon-to-be-stale buffer
             }
-            LogManager.Log(LogLevel.Info, "Display change detected. DirectX resources will be reinitialized.");
+            LogManager.Log(LogLevel.Info, "Display change detected. DirectX resources will be reinitialized on next frame.");
         }
 
         public void HandlePendingDisplayChanges()
@@ -70,14 +79,29 @@ namespace AILogic
             {
                 if (!_displayChangesPending) return;
 
+                // Exponential backoff between init attempts (100ms, 200, 400, ... capped at 5s).
+                // Without this, a flaky display unplug or UAC prompt triggers a full DXGI
+                // enum/create/duplicate cycle every frame at 60-200 Hz.
+                int backoffMs = Math.Min(5000, 100 * (1 << Math.Min(_displayInitAttempts, 6)));
+                if ((DateTime.UtcNow - _lastDisplayInitAttempt).TotalMilliseconds < backoffMs) return;
+
+                _lastDisplayInitAttempt = DateTime.UtcNow;
+
                 try
                 {
                     InitializeDxgiDuplication();
                     _displayChangesPending = false;
+                    _displayInitAttempts = 0;
                 }
                 catch (Exception ex)
                 {
-
+                    _displayInitAttempts++;
+                    // Only log every attempt for the first few; after that, only on checkpoints.
+                    if (_displayInitAttempts <= 3 || _displayInitAttempts % 10 == 0)
+                    {
+                        LogManager.Log(LogLevel.Error,
+                            $"Failed to reinitialize DirectX after display change (attempt {_displayInitAttempts}): {ex.Message}");
+                    }
                 }
             }
         }
@@ -268,7 +292,7 @@ namespace AILogic
                     if (_dxDevice == null || _dxDevice.ImmediateContext == null || _deskDuplication == null)
                     {
                         lock (_displayLock) { _displayChangesPending = true; }
-                        return GetCachedFrame(detectionBox);
+                        return TryReturnLastDirectXFrame(detectionBox);
                     }
                 }
 
@@ -276,6 +300,7 @@ namespace AILogic
                 {
                     directXBitmap?.Dispose();
                     directXBitmap = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+                    _directXBitmapValid = false; // freshly allocated, no data yet
                 }
 
                 // Check if we need new staging texture - always match requested size
@@ -303,24 +328,26 @@ namespace AILogic
 
                 if (result == Vortice.DXGI.ResultCode.WaitTimeout)
                 {
-                    // No new frame available - this is normal
-                    _consecutiveFailures = 0; // Reset failure counter
-                    return GetCachedFrame(detectionBox);
+                    // No new frame available - this is normal for static scenes. Return the
+                    // previous valid capture (still in directXBitmap) so inference can re-run.
+                    _consecutiveFailures = 0;
+                    return TryReturnLastDirectXFrame(detectionBox);
                 }
                 else if (result == Vortice.DXGI.ResultCode.DeviceRemoved || result == Vortice.DXGI.ResultCode.AccessLost)
                 { // Device lost - need to reinitialize
                     _consecutiveFailures++;
+                    _directXBitmapValid = false;
 
                     if (_consecutiveFailures >= MAX_CONSECUTIVE_FAILURES)
                         lock (_displayLock) { _displayChangesPending = true; }
 
-                    return GetCachedFrame(detectionBox);
+                    return null;
                 }
                 else if (result != Result.Ok)
                 {
-                    // Other error
+                    // Other error — don't poison validity, just return whatever's still there.
                     _consecutiveFailures++;
-                    return GetCachedFrame(detectionBox);
+                    return TryReturnLastDirectXFrame(detectionBox);
                 }
 
                 frameAcquired = true;
@@ -362,7 +389,7 @@ namespace AILogic
                     else
                     {
                         LogManager.Log(LogLevel.Warning, "No visible region to copy from DirectX capture.", true, 3000);
-                        return GetCachedFrame(detectionBox);
+                        return TryReturnLastDirectXFrame(detectionBox);
                     }
 
                     #endregion
@@ -420,9 +447,9 @@ namespace AILogic
                     }
 
 
-                    resultBitmap = (Bitmap)directXBitmap.Clone();
-                    UpdateCache(resultBitmap, detectionBox);
-                    return resultBitmap;
+                    _directXBitmapValid = true;
+                    _directXBitmapBounds = detectionBox;
+                    return directXBitmap;
                 }
             }
             catch (Exception e)
@@ -432,7 +459,7 @@ namespace AILogic
                 if (++_consecutiveFailures >= MAX_CONSECUTIVE_FAILURES)
                     lock (_displayLock) { _displayChangesPending = true; }
 
-                return GetCachedFrame(detectionBox);
+                return TryReturnLastDirectXFrame(detectionBox);
             }
             finally
             {
@@ -448,34 +475,16 @@ namespace AILogic
 
             }
         }
-        #region Frame Caching
-
-
-        private void UpdateCache(Bitmap frame, Rectangle bounds)
+        // Returns the persistent directXBitmap buffer if it holds a valid frame whose bounds
+        // match the requested detectionBox. The caller borrows the reference and must not dispose.
+        private Bitmap? TryReturnLastDirectXFrame(Rectangle detectionBox)
         {
-            if (_cachedFrame == null ||
-                !_cachedFrameBounds.Equals(bounds) ||
-                DateTime.Now - _lastFrameTime > _frameCacheTimeout)
-            {
-                _cachedFrame?.Dispose();
-                _cachedFrame = (Bitmap)frame.Clone();
-                _cachedFrameBounds = bounds;
-            }
-            _lastFrameTime = DateTime.Now;
+            if (!_directXBitmapValid) return null;
+            if (directXBitmap == null) return null;
+            if (_directXBitmapBounds.Width != detectionBox.Width
+                || _directXBitmapBounds.Height != detectionBox.Height) return null;
+            return directXBitmap;
         }
-
-
-        private Bitmap? GetCachedFrame(Rectangle detectionBox)
-        {
-            if (_cachedFrame != null &&
-                _cachedFrameBounds.Equals(detectionBox) &&
-                DateTime.Now - _lastFrameTime <= _frameCacheTimeout)
-            {
-                return (Bitmap)_cachedFrame.Clone();
-            }
-            return null;
-        }
-        #endregion
         #endregion
 
         #region GDI
@@ -515,10 +524,10 @@ namespace AILogic
                     }
                 }
 
-                // Clone the bitmap to avoid race conditions with Sticky Aim / SaveFrame
-                // The source bitmap is reused, so returning it directly can cause crashes
-                // if the caller is still using it when the next frame capture starts
-                return (Bitmap)screenCaptureBitmap.Clone();
+                // Return the persistent buffer directly — the AI loop calls ScreenGrab and
+                // consumes the result synchronously before the next call, so no clone is needed.
+                // SaveFrame (the only rare consumer that could race) clones internally.
+                return screenCaptureBitmap;
             }
             catch (Exception ex)
             {
@@ -551,7 +560,6 @@ namespace AILogic
                 directXBitmap = null;
 
                 _currentCaptureMethod = selectedMethod;
-                _notificationShown = false; // Reset notification flag on method change
 
                 // Dispose DX resources when switching to GDI
                 if (selectedMethod == "GDI+")
@@ -595,13 +603,13 @@ namespace AILogic
                     _deskDuplication?.Dispose();
                     _stagingTex?.Dispose();
                     _dxDevice?.Dispose();
-                    _cachedFrame?.Dispose();
                     directXBitmap?.Dispose();
 
                     _deskDuplication = null;
                     _stagingTex = null;
                     _dxDevice = null;
-                    _cachedFrame = null;
+                    directXBitmap = null;
+                    _directXBitmapValid = false;
 
                     // Small delay to ensure resources are fully released
                     //System.Threading.Thread.Sleep(50);

@@ -1,4 +1,4 @@
-﻿using Aimmy2.Class;
+using Aimmy2.Class;
 
 namespace AILogic
 {
@@ -216,12 +216,9 @@ namespace AILogic
 
     internal class ShalloePredictionV2
     {
-        /// <summary>
-        /// Velocity-based prediction using historical velocity averaging
-        /// Fixed to use proper velocity calculation instead of broken position averaging
-        /// </summary>
-        private static List<int> _velocityXHistory = new(5);
-        private static List<int> _velocityYHistory = new(5);
+        // FIFO history of per-frame velocity samples used by the velocity-averaging predictor.
+        private static Queue<int> _velocityXHistory = new(5);
+        private static Queue<int> _velocityYHistory = new(5);
 
         private static int _prevX = 0;
         private static int _prevY = 0;
@@ -247,12 +244,12 @@ namespace AILogic
             // Add to history, removing oldest if full
             if (_velocityXHistory.Count >= MaxHistorySize)
             {
-                _velocityXHistory.RemoveAt(0);
-                _velocityYHistory.RemoveAt(0);
+                _velocityXHistory.Dequeue();
+                _velocityYHistory.Dequeue();
             }
 
-            _velocityXHistory.Add(velocityX);
-            _velocityYHistory.Add(velocityY);
+            _velocityXHistory.Enqueue(velocityX);
+            _velocityYHistory.Enqueue(velocityY);
 
             // Store current position for next frame
             _prevX = targetX;

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Visuality;
 
 namespace Aimmy2.Class
@@ -9,18 +10,18 @@ namespace Aimmy2.Class
         public static DetectedPlayerWindow? DetectedPlayerOverlay;
         public static FOV? FOVWindow;
 
-        public static Dictionary<string, dynamic> bindingSettings = new()
+        public static ConcurrentDictionary<string, dynamic> bindingSettings = new(new System.Collections.Generic.Dictionary<string, dynamic>
         {
-            { "Aim Keybind", "Right"},
-            { "Second Aim Keybind", "LMenu"},
-            { "Dynamic FOV Keybind", "Left"},
-            { "Emergency Stop Keybind", "Delete"},
-            { "Model Switch Keybind", "OemPipe"}
-        };
+            { "Aim Keybind", "Right" },
+            { "Second Aim Keybind", "LMenu" },
+            { "Dynamic FOV Keybind", "Left" },
+            { "Emergency Stop Keybind", "Delete" },
+            { "Model Switch Keybind", "OemPipe" }
+        });
 
-        public static Dictionary<string, dynamic> sliderSettings = new()
+        public static ConcurrentDictionary<string, dynamic> sliderSettings = new(new System.Collections.Generic.Dictionary<string, dynamic>
         {
-            { "Suggested Model", ""},
+            { "Suggested Model", "" },
             { "FOV Size", 640 },
             { "Dynamic FOV Size", 200 },
             { "Mouse Sensitivity (+/-)", 0.80 },
@@ -30,7 +31,7 @@ namespace Aimmy2.Class
             { "Y Offset (%)", 50 },
             { "X Offset (Left/Right)", 0 },
             { "X Offset (%)", 50 },
-            { "EMA Smoothening", 0.5},
+            { "EMA Smoothening", 0.5 },
             { "Kalman Lead Time", 0.10 },
             { "WiseTheFox Lead Time", 0.15 },
             { "Shalloe Lead Multiplier", 3.0 },
@@ -40,11 +41,11 @@ namespace Aimmy2.Class
             { "Corner Radius", 0 },
             { "Border Thickness", 1 },
             { "Opacity", 1 }
-        };
+        });
 
-        // Make sure the Settings Name is the EXACT Same as the Toggle Name or I will smack you :joeangy:
-        // nori
-        public static Dictionary<string, dynamic> toggleState = new()
+        // INVARIANT: keys in toggleState MUST exactly match the UI control names — they are
+        // looked up by string from XAML and from feature code via Dictionary.toggleState["..."].
+        public static ConcurrentDictionary<string, dynamic> toggleState = new(new System.Collections.Generic.Dictionary<string, dynamic>
         {
             { "Aim Assist", false },
             { "Sticky Aim", false },
@@ -60,7 +61,6 @@ namespace Aimmy2.Class
             { "Show Detected Player", false },
             { "Cursor Check", false },
             { "Spray Mode", false },
-            //{ "Only When Held", false },
             { "Show FOV", true },
             { "Show AI Confidence", false },
             { "Show Tracers", false },
@@ -70,14 +70,12 @@ namespace Aimmy2.Class
             { "Mouse Background Effect", true },
             { "Debug Mode", false },
             { "UI TopMost", false },
-            //--
             { "StreamGuard", false },
-            //--
             { "X Axis Percentage Adjustment", false },
             { "Y Axis Percentage Adjustment", false }
-        };
+        });
 
-        public static Dictionary<string, dynamic> minimizeState = new()
+        public static ConcurrentDictionary<string, dynamic> minimizeState = new(new System.Collections.Generic.Dictionary<string, dynamic>
         {
             { "Aim Assist", false },
             { "Aim Config", false },
@@ -89,10 +87,10 @@ namespace Aimmy2.Class
             { "Settings Menu", false },
             { "X/Y Percentage Adjustment", false },
             { "Theme Settings", false },
-            { "Screen Settings", false}
-        };
+            { "Screen Settings", false }
+        });
 
-        public static Dictionary<string, dynamic> dropdownState = new()
+        public static ConcurrentDictionary<string, dynamic> dropdownState = new(new System.Collections.Generic.Dictionary<string, dynamic>
         {
             { "Prediction Method", "Kalman Filter" },
             { "Detection Area Type", "Closest to Center Screen" },
@@ -103,18 +101,71 @@ namespace Aimmy2.Class
             { "Movement Path", "Cubic Bezier" },
             { "Image Size", "640" },
             { "Target Class", "Best Confidence" }
-        };
+        });
 
-        public static Dictionary<string, dynamic> colorState = new()
+        public static ConcurrentDictionary<string, dynamic> colorState = new(new System.Collections.Generic.Dictionary<string, dynamic>
         {
-            { "FOV Color", "#FF8080FF"},
-            { "Detected Player Color", "#FF00FFFF"},
+            { "FOV Color", "#FF8080FF" },
+            { "Detected Player Color", "#FF00FFFF" },
             { "Theme Color", "#FF722ED1" }
-        };
+        });
 
-        public static Dictionary<string, dynamic> filelocationState = new()
+        public static ConcurrentDictionary<string, dynamic> filelocationState = new(new System.Collections.Generic.Dictionary<string, dynamic>
         {
-            { "ddxoft DLL Location", ""}
-        };
+            { "ddxoft DLL Location", "" }
+        });
+
+        /// <summary>
+        /// Clamps all slider settings to their valid ranges.
+        /// Called after loading a config file to prevent corrupted/hand-edited
+        /// values from causing undefined behaviour.
+        /// </summary>
+        public static void ValidateSettings()
+        {
+            static void Clamp(ConcurrentDictionary<string, dynamic> dict, string key, double min, double max)
+            {
+                if (!dict.ContainsKey(key)) return;
+                try
+                {
+                    // Convert.ToDouble handles int, long, double, decimal, and numeric strings
+                    double v = Convert.ToDouble(dict[key]);
+
+                    // NaN/Infinity poison the downstream math (Math.Clamp returns NaN for NaN input;
+                    // NaN < x and NaN > x both evaluate false, so the FOV filter would let every
+                    // detection through). Snap to the midpoint as a safe recovery value.
+                    if (double.IsNaN(v) || double.IsInfinity(v))
+                    {
+                        dict[key] = (min + max) / 2.0;
+                        return;
+                    }
+
+                    dict[key] = Math.Clamp(v, min, max);
+                }
+                catch
+                {
+                    // Leave the entry alone — don't overwrite a corrupt value with a guessed default
+                }
+            }
+
+            Clamp(sliderSettings, "FOV Size",                  10,   800);
+            Clamp(sliderSettings, "Dynamic FOV Size",           10,   800);
+            Clamp(sliderSettings, "Mouse Sensitivity (+/-)",    0.01, 1.0);
+            Clamp(sliderSettings, "Mouse Jitter",               0,    20);
+            Clamp(sliderSettings, "Sticky Aim Threshold",       1,    400);
+            Clamp(sliderSettings, "Y Offset (Up/Down)",        -200,  200);
+            Clamp(sliderSettings, "Y Offset (%)",               0,    100);
+            Clamp(sliderSettings, "X Offset (Left/Right)",     -200,  200);
+            Clamp(sliderSettings, "X Offset (%)",               0,    100);
+            Clamp(sliderSettings, "EMA Smoothening",            0.01, 1.0);
+            Clamp(sliderSettings, "Kalman Lead Time",           0,    1.0);
+            Clamp(sliderSettings, "WiseTheFox Lead Time",       0,    1.0);
+            Clamp(sliderSettings, "Shalloe Lead Multiplier",    0.1,  10);
+            Clamp(sliderSettings, "Auto Trigger Delay",         0,    5.0);
+            Clamp(sliderSettings, "AI Minimum Confidence",      1,    99);
+            Clamp(sliderSettings, "AI Confidence Font Size",    8,    72);
+            Clamp(sliderSettings, "Corner Radius",              0,    50);
+            Clamp(sliderSettings, "Border Thickness",           0,    10);
+            Clamp(sliderSettings, "Opacity",                    0,    1.0);
+        }
     }
 }

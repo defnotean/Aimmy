@@ -1,4 +1,4 @@
-﻿using AILogic;
+using AILogic;
 using Aimmy2.Class;
 using Class;
 using InputLogic;
@@ -26,10 +26,12 @@ namespace Aimmy2.AILogic
         private readonly object _sizeLock = new object();
         private volatile bool _sizeChangePending = false;
 
+        private int _pendingImageSize;
         public void RequestSizeChange(int newSize)
         {
             lock (_sizeLock)
             {
+                _pendingImageSize = newSize;
                 _sizeChangePending = true;
             }
         }
@@ -60,7 +62,14 @@ namespace Aimmy2.AILogic
         private KalmanPrediction kalmanPrediction;
         private WiseTheFoxPrediction wtfpredictionManager;
 
-        private byte[]? _bitmapBuffer; // Reusable buffer for bitmap operations
+        // Overlay rate-limiting — cap ESP/confidence updates at ~60 Hz
+        private readonly Stopwatch _overlayUpdateStopwatch = Stopwatch.StartNew();
+        private const double OVERLAY_UPDATE_INTERVAL_MS = 16.67;
+
+        // Dispatcher coalescing — at most one UpdateOverlay BeginInvoke in the dispatcher queue
+        // at a time. When the UI thread hitches (GC, layout, DPI), this prevents the queue from
+        // growing unbounded and producing a catch-up storm of stale overlay updates.
+        private int _overlayDispatchPending = 0;
 
         // Display-aware properties
         private int ScreenWidth => DisplayManager.ScreenWidth;
@@ -74,8 +83,21 @@ namespace Aimmy2.AILogic
         private Thread? _aiLoopThread;
         private volatile bool _isAiLoopRunning;
 
-        // For Auto-Labelling Data System
-        private bool PlayerFound = false;
+        // Per-iteration error tracking — keeps the loop from spamming the log + thrashing the disk
+        // when an exception fires every frame (e.g. DML device lost, dispatcher shut down).
+        private int _consecutiveLoopFailures = 0;
+        private string _lastLoopError = "";
+        private const int MAX_CONSECUTIVE_LOOP_FAILURES = 100;
+
+        // ONNX session rebuild on DirectML device-lost (GPU TDR, OS hibernate, driver reset).
+        // Without this, _onnxModel.Run() throws OnnxRuntimeException every frame forever after
+        // the GPU resets, and the loop just logs and backs off.
+        private string? _modelPath;
+        private bool _lastUsedDirectML = true;
+        private int _consecutiveOnnxFailures = 0;
+        private int _sessionRebuildAttempts = 0;
+        private const int ONNX_FAILURES_BEFORE_REBUILD = 5;
+        private const int MAX_SESSION_REBUILDS = 3;
 
         // Sticky-Aim
         private Prediction? _currentTarget = null;
@@ -85,10 +107,6 @@ namespace Aimmy2.AILogic
         // Enhanced Sticky Aim State
         private float _lastTargetVelocityX = 0f;
         private float _lastTargetVelocityY = 0f;
-        private float _targetLockScore = 0f;           // Accumulated "stickiness" score
-        private const float LOCK_SCORE_DECAY = 0.85f;  // Decay per frame when target not matched
-        private const float LOCK_SCORE_GAIN = 15f;     // Gain per frame when target matched
-        private const float MAX_LOCK_SCORE = 100f;     // Maximum accumulated score
         private const float REFERENCE_TARGET_SIZE = 10000f; // Reference area for "close" targets (approx 100x100)
         private int _framesWithoutMatch = 0;           // Consecutive frames where current target wasn't found
 
@@ -113,6 +131,12 @@ namespace Aimmy2.AILogic
         private DenseTensor<float>? _reusableTensor;
         private float[]? _reusableInputArray;
         private List<NamedOnnxValue>? _reusableInputs;
+
+        // Reusable list backing for PrepareKDTreeData. Avoids allocating an ~67KB backing array
+        // and triggering a list-grow each frame. Sized to the max NUM_DETECTIONS we'll see (8400
+        // for a 640 model). Clear() before each populate; caller holds the reference only for the
+        // duration of the current frame.
+        private List<Prediction> _reusableKDPredictions = new(8400);
 
         // Benchmarking
         private readonly Dictionary<string, BenchmarkData> _benchmarks = new();
@@ -276,8 +300,12 @@ namespace Aimmy2.AILogic
                     return Task.CompletedTask;
                 }
 
-                // Pre-allocate bitmap buffer
-                _bitmapBuffer = new byte[3 * IMAGE_SIZE * IMAGE_SIZE];
+                // Remember how we loaded the model so a device-lost recovery can rebuild
+                // the session with the same execution provider.
+                _modelPath = modelPath;
+                _lastUsedDirectML = useDirectML;
+
+                // Tensor and input arrays are allocated lazily in GetClosestPrediction
             }
             catch (Exception ex)
             {
@@ -286,12 +314,25 @@ namespace Aimmy2.AILogic
                 return Task.CompletedTask;
             }
 
-            // Begin the loop
+            // Begin the loop on a dedicated AboveNormal-priority thread.
+            // AiLoop returns a Task so exceptions are observable; the thread
+            // blocks on it via GetResult and a final try/catch logs anything
+            // that escapes the inner per-iteration try/catch.
             _isAiLoopRunning = true;
-            _aiLoopThread = new Thread(AiLoop)
+            _aiLoopThread = new Thread(() =>
+            {
+                try
+                {
+                    AiLoop().GetAwaiter().GetResult();
+                }
+                catch (Exception ex)
+                {
+                    Log(LogLevel.Error, $"AI loop terminated unexpectedly: {ex.Message}", true);
+                }
+            })
             {
                 IsBackground = true,
-                Priority = ThreadPriority.AboveNormal // Higher priority for AI thread
+                Priority = ThreadPriority.AboveNormal
             };
             _aiLoopThread.Start();
             return Task.CompletedTask;
@@ -477,20 +518,34 @@ namespace Aimmy2.AILogic
             Dictionary.toggleState["Show Detected Player"] ||
             Dictionary.toggleState["Auto Trigger"];
 
-        private async void AiLoop()
+        private async Task AiLoop()
         {
             Stopwatch stopwatch = new();
             DetectedPlayerWindow? DetectedPlayerOverlay = Dictionary.DetectedPlayerOverlay;
 
             while (_isAiLoopRunning)
             {
-                // Check for pending size changes at the start of each iteration
+                try
+                {
+                // Apply any pending image-size change at the start of each frame
                 lock (_sizeLock)
                 {
-                    if (_sizeChangePending)
+                    if (_sizeChangePending && _pendingImageSize > 0)
                     {
-                        // Skip this iteration to allow clean shutdown
-                        continue;
+                        _currentImageSize = _pendingImageSize;
+                        _sizeChangePending = false;
+                        _pendingImageSize = 0; // consumed — prevent stale re-apply
+                        // Force tensor/array recreation for new size
+                        _reusableTensor = null;
+                        _reusableInputArray = null;
+                        // Sticky-aim state holds absolute screen coords captured under the previous
+                        // detectionBox geometry — those numbers no longer match the new image size
+                        // and would falsely trigger a "different target" branch for ~3 frames.
+                        ResetStickyAimState();
+                    }
+                    else
+                    {
+                        _sizeChangePending = false;
                     }
                 }
 
@@ -501,7 +556,7 @@ namespace Aimmy2.AILogic
 
                 using (Benchmark("AILoopIteration"))
                 {
-                    UpdateFOV();
+                    await UpdateFOV();
 
                     if (ShouldProcess())
                     {
@@ -510,7 +565,7 @@ namespace Aimmy2.AILogic
                             Prediction? closestPrediction;
                             using (Benchmark("GetClosestPrediction"))
                             {
-                                closestPrediction = await GetClosestPrediction();
+                                closestPrediction = GetClosestPrediction();
                             }
 
                             if (closestPrediction == null)
@@ -551,6 +606,120 @@ namespace Aimmy2.AILogic
                 }
 
                 stopwatch.Stop();
+
+                // Iteration succeeded — reset the failure counters so the next error logs fresh.
+                if (_consecutiveLoopFailures != 0)
+                {
+                    _consecutiveLoopFailures = 0;
+                    _lastLoopError = "";
+                }
+                if (_consecutiveOnnxFailures != 0) _consecutiveOnnxFailures = 0;
+                }
+                catch (OperationCanceledException) { break; }
+                catch (Exception ex)
+                {
+                    _consecutiveLoopFailures++;
+                    bool isOnnxException = ex is OnnxRuntimeException;
+                    if (isOnnxException) _consecutiveOnnxFailures++;
+
+                    // Log only on first occurrence and at exponential checkpoints (1, 10, 100, ...).
+                    // Logging every iteration at 60-200 Hz fills the debug.txt file in seconds.
+                    bool messageChanged = ex.Message != _lastLoopError;
+                    bool atCheckpoint = _consecutiveLoopFailures == 1
+                                        || _consecutiveLoopFailures == 10
+                                        || _consecutiveLoopFailures == 100;
+                    if (messageChanged || atCheckpoint)
+                    {
+                        Log(LogLevel.Error, $"AI loop iteration error (#{_consecutiveLoopFailures}): {ex.Message}");
+                        _lastLoopError = ex.Message;
+                    }
+
+                    // DirectML device-lost recovery. If ONNX keeps throwing on every Run() call,
+                    // the GPU has probably been reset (TDR, sleep, driver crash). Rebuild the
+                    // InferenceSession with the same execution provider; bounded attempts so a
+                    // permanently broken model doesn't loop forever.
+                    if (isOnnxException
+                        && _consecutiveOnnxFailures >= ONNX_FAILURES_BEFORE_REBUILD
+                        && _sessionRebuildAttempts < MAX_SESSION_REBUILDS
+                        && _modelPath != null)
+                    {
+                        _sessionRebuildAttempts++;
+                        Log(LogLevel.Warning,
+                            $"ONNX session appears dead, attempting rebuild ({_sessionRebuildAttempts}/{MAX_SESSION_REBUILDS})", true);
+                        if (TryRebuildOnnxSession())
+                        {
+                            _consecutiveOnnxFailures = 0;
+                            _consecutiveLoopFailures = 0;
+                            _lastLoopError = "";
+                            _sessionRebuildAttempts = 0; // per-incident, not per-process lifetime
+                            Log(LogLevel.Info, "ONNX session rebuild succeeded.", true);
+                        }
+                        else if (_sessionRebuildAttempts >= MAX_SESSION_REBUILDS)
+                        {
+                            // Rebuild exhausted. Don't enter the silent-no-targets loop
+                            // (_onnxModel is null → GetClosestPrediction returns null → no
+                            // exception → counter resets → loop spins forever).
+                            Log(LogLevel.Error,
+                                "ONNX session rebuild exhausted, disabling Aim Assist", true);
+                            Dictionary.toggleState["Aim Assist"] = false;
+                            Dictionary.toggleState["Auto Trigger"] = false;
+                            break;
+                        }
+                    }
+
+                    if (_consecutiveLoopFailures >= MAX_CONSECUTIVE_LOOP_FAILURES)
+                    {
+                        Log(LogLevel.Error,
+                            $"AI loop: {MAX_CONSECUTIVE_LOOP_FAILURES} consecutive failures, disabling Aim Assist", true);
+                        Dictionary.toggleState["Aim Assist"] = false;
+                        Dictionary.toggleState["Auto Trigger"] = false;
+                        break;
+                    }
+
+                    // Exponential back-off: 10ms, 20, 40, 80, 160, 320, 640, capped at 1000ms.
+                    int delayMs = Math.Min(1000, 10 * (1 << Math.Min(_consecutiveLoopFailures - 1, 6)));
+                    await Task.Delay(delayMs);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Rebuilds the InferenceSession after a DirectML device-lost / GPU reset. Uses the same
+        /// modelPath and execution provider as the last successful load. Caller is responsible for
+        /// gating retries (see _sessionRebuildAttempts).
+        /// </summary>
+        private bool TryRebuildOnnxSession()
+        {
+            if (_modelPath == null) return false;
+            try
+            {
+                _onnxModel?.Dispose();
+                _onnxModel = null;
+                _reusableTensor = null;
+                _reusableInputs = null;
+
+                var so = new SessionOptions
+                {
+                    EnableCpuMemArena = true,
+                    EnableMemoryPattern = false,
+                    GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
+                    ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
+                    InterOpNumThreads = 1,
+                    IntraOpNumThreads = 4
+                };
+                if (_lastUsedDirectML) so.AppendExecutionProvider_DML();
+                else so.AppendExecutionProvider_CPU();
+
+                _onnxModel = new InferenceSession(_modelPath, so);
+                _outputNames = new List<string>(_onnxModel.OutputMetadata.Keys);
+                return ValidateOnnxShape();
+            }
+            catch (Exception ex)
+            {
+                Log(LogLevel.Error, $"ONNX session rebuild failed: {ex.Message}");
+                _onnxModel?.Dispose();
+                _onnxModel = null;
+                return false;
             }
         }
 
@@ -563,10 +732,12 @@ namespace Aimmy2.AILogic
             // or if the aim keybinds are not held,
             // or if constant AI tracking is enabled,
             // we check for spray release and return
+            // Auto-trigger fires only when: feature is on, Aim Keybind is held *exclusively*
+            // (the Second Aim Keybind acts as an explicit suppressor to avoid trigger-spam when
+            // both modifiers are pressed), and Constant AI Tracking is NOT engaged.
             if (!Dictionary.toggleState["Auto Trigger"] ||
                 !(InputBindingManager.IsHoldingBinding("Aim Keybind") && !InputBindingManager.IsHoldingBinding("Second Aim Keybind")) ||
-                Dictionary.toggleState["Constant AI Tracking"]) // this logic is a bit weird, but it works.
-                                                                // but it might need to be revised
+                Dictionary.toggleState["Constant AI Tracking"])
             {
                 CheckSprayRelease();
                 return;
@@ -619,7 +790,7 @@ namespace Aimmy2.AILogic
             }
         }
 
-        private async void UpdateFOV()
+        private async Task UpdateFOV()
         {
             if (Dictionary.dropdownState["Detection Area Type"] == "Closest to Mouse" && Dictionary.toggleState["FOV"])
             {
@@ -666,86 +837,125 @@ namespace Aimmy2.AILogic
 
         private void UpdateOverlay(DetectedPlayerWindow DetectedPlayerOverlay, Prediction closestPrediction)
         {
+            // Drop this update if a previous BeginInvoke is still queued. Combined with the
+            // 60Hz rate limit upstream, this caps the dispatcher queue at depth 1.
+            if (Interlocked.CompareExchange(ref _overlayDispatchPending, 1, 0) != 0) return;
+
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher == null)
+            {
+                // No UI to dispatch to (shutdown). Clear the flag and bail.
+                Volatile.Write(ref _overlayDispatchPending, 0);
+                return;
+            }
+
             var scalingFactorX = WinAPICaller.scalingFactorX;
             var scalingFactorY = WinAPICaller.scalingFactorY;
 
-            // Convert screen coordinates to display-relative coordinates
-            var displayRelativeX = LastDetectionBox.X - DisplayManager.ScreenLeft;
-            var displayRelativeY = LastDetectionBox.Y - DisplayManager.ScreenTop;
+            // Snapshot mutable instance state to locals. The AI thread will continue to update
+            // LastDetectionBox / AIConf while the lambda runs on the UI thread; capturing locals
+            // gives the lambda a consistent view per dispatched call.
+            var box = LastDetectionBox;
+            var conf = AIConf;
+            var screenLeft = DisplayManager.ScreenLeft;
+            var screenTop = DisplayManager.ScreenTop;
+            var screenWidth = DisplayManager.ScreenWidth;
 
-            // Calculate center position in display-relative coordinates
-            var centerX = Convert.ToInt16(displayRelativeX / scalingFactorX) + (LastDetectionBox.Width / 2.0);
+            var displayRelativeX = box.X - screenLeft;
+            var displayRelativeY = box.Y - screenTop;
+            var centerX = Convert.ToInt16(displayRelativeX / scalingFactorX) + (box.Width / 2.0);
             var centerY = Convert.ToInt16(displayRelativeY / scalingFactorY);
 
-            Application.Current.Dispatcher.Invoke(() =>
+            // BeginInvoke can throw synchronously if the dispatcher is shutting down. We must
+            // reset the flag in that case — otherwise the lambda's finally never runs and
+            // _overlayDispatchPending sticks at 1 forever, silently freezing all future overlay
+            // updates for the rest of the session.
+            try
             {
-                if (Dictionary.toggleState["Show AI Confidence"])
+            dispatcher.BeginInvoke(() =>
+            {
+                try
                 {
-                    DetectedPlayerOverlay.DetectedPlayerConfidence.Opacity = 1;
-                    DetectedPlayerOverlay.DetectedPlayerConfidence.Content = $"{closestPrediction.ClassName}: {Math.Round((AIConf * 100), 2)}%";
-
-                    var labelEstimatedHalfWidth = DetectedPlayerOverlay.DetectedPlayerConfidence.ActualWidth / 2.0;
-                    DetectedPlayerOverlay.DetectedPlayerConfidence.Margin = new Thickness(
-                        centerX - labelEstimatedHalfWidth,
-                        centerY - DetectedPlayerOverlay.DetectedPlayerConfidence.ActualHeight - 2, 0, 0);
-                }
-                var showTracers = Dictionary.toggleState["Show Tracers"];
-                DetectedPlayerOverlay.DetectedTracers.Opacity = showTracers ? 1 : 0;
-                if (showTracers)
-                {
-                    var tracerPosition = Dictionary.dropdownState["Tracer Position"];
-
-                    var boxTop = centerY;
-                    var boxBottom = centerY + LastDetectionBox.Height;
-                    var boxHorizontalCenter = centerX;
-                    var boxVerticalCenter = centerY + (LastDetectionBox.Height / 2.0);
-                    var boxLeft = centerX - (LastDetectionBox.Width / 2.0);
-                    var boxRight = centerX + (LastDetectionBox.Width / 2.0);
-
-                    switch (tracerPosition)
+                    if (Dictionary.toggleState["Show AI Confidence"])
                     {
-                        case "Top":
-                            DetectedPlayerOverlay.DetectedTracers.X2 = boxHorizontalCenter;
-                            DetectedPlayerOverlay.DetectedTracers.Y2 = boxTop;
-                            break;
+                        DetectedPlayerOverlay.DetectedPlayerConfidence.Opacity = 1;
+                        DetectedPlayerOverlay.DetectedPlayerConfidence.Content = $"{closestPrediction.ClassName}: {Math.Round((conf * 100), 2)}%";
 
-                        case "Bottom":
-                            DetectedPlayerOverlay.DetectedTracers.X2 = boxHorizontalCenter;
-                            DetectedPlayerOverlay.DetectedTracers.Y2 = boxBottom;
-                            break;
-
-                        case "Middle":
-                            var screenHorizontalCenter = DisplayManager.ScreenWidth / (2.0 * WinAPICaller.scalingFactorX);
-                            if (boxHorizontalCenter < screenHorizontalCenter)
-                            {
-                                // if the box is on the left half of the screen, aim for the right-middle of the box
-                                DetectedPlayerOverlay.DetectedTracers.X2 = boxRight;
-                                DetectedPlayerOverlay.DetectedTracers.Y2 = boxVerticalCenter;
-                            }
-                            else
-                            {
-                                // if the box is on the right half, aim for the left-middle
-                                DetectedPlayerOverlay.DetectedTracers.X2 = boxLeft;
-                                DetectedPlayerOverlay.DetectedTracers.Y2 = boxVerticalCenter;
-                            }
-                            break;
-
-                        default:
-                            // default to the bottom-center if the setting is unrecognized
-                            DetectedPlayerOverlay.DetectedTracers.X2 = boxHorizontalCenter;
-                            DetectedPlayerOverlay.DetectedTracers.Y2 = boxBottom;
-                            break;
+                        var labelEstimatedHalfWidth = DetectedPlayerOverlay.DetectedPlayerConfidence.ActualWidth / 2.0;
+                        DetectedPlayerOverlay.DetectedPlayerConfidence.Margin = new Thickness(
+                            centerX - labelEstimatedHalfWidth,
+                            centerY - DetectedPlayerOverlay.DetectedPlayerConfidence.ActualHeight - 2, 0, 0);
                     }
+                    var showTracers = Dictionary.toggleState["Show Tracers"];
+                    DetectedPlayerOverlay.DetectedTracers.Opacity = showTracers ? 1 : 0;
+                    if (showTracers)
+                    {
+                        var tracerPosition = Dictionary.dropdownState["Tracer Position"];
+
+                        var boxTop = centerY;
+                        var boxBottom = centerY + box.Height;
+                        var boxHorizontalCenter = centerX;
+                        var boxVerticalCenter = centerY + (box.Height / 2.0);
+                        var boxLeft = centerX - (box.Width / 2.0);
+                        var boxRight = centerX + (box.Width / 2.0);
+
+                        switch (tracerPosition)
+                        {
+                            case "Top":
+                                DetectedPlayerOverlay.DetectedTracers.X2 = boxHorizontalCenter;
+                                DetectedPlayerOverlay.DetectedTracers.Y2 = boxTop;
+                                break;
+
+                            case "Bottom":
+                                DetectedPlayerOverlay.DetectedTracers.X2 = boxHorizontalCenter;
+                                DetectedPlayerOverlay.DetectedTracers.Y2 = boxBottom;
+                                break;
+
+                            case "Middle":
+                                var screenHorizontalCenter = screenWidth / (2.0 * scalingFactorX);
+                                if (boxHorizontalCenter < screenHorizontalCenter)
+                                {
+                                    // if the box is on the left half of the screen, aim for the right-middle of the box
+                                    DetectedPlayerOverlay.DetectedTracers.X2 = boxRight;
+                                    DetectedPlayerOverlay.DetectedTracers.Y2 = boxVerticalCenter;
+                                }
+                                else
+                                {
+                                    // if the box is on the right half, aim for the left-middle
+                                    DetectedPlayerOverlay.DetectedTracers.X2 = boxLeft;
+                                    DetectedPlayerOverlay.DetectedTracers.Y2 = boxVerticalCenter;
+                                }
+                                break;
+
+                            default:
+                                // default to the bottom-center if the setting is unrecognized
+                                DetectedPlayerOverlay.DetectedTracers.X2 = boxHorizontalCenter;
+                                DetectedPlayerOverlay.DetectedTracers.Y2 = boxBottom;
+                                break;
+                        }
+                    }
+
+                    DetectedPlayerOverlay.Opacity = Dictionary.sliderSettings["Opacity"];
+
+                    DetectedPlayerOverlay.DetectedPlayerFocus.Opacity = 1;
+                    DetectedPlayerOverlay.DetectedPlayerFocus.Margin = new Thickness(
+                        centerX - (box.Width / 2.0), centerY, 0, 0);
+                    DetectedPlayerOverlay.DetectedPlayerFocus.Width = box.Width;
+                    DetectedPlayerOverlay.DetectedPlayerFocus.Height = box.Height;
                 }
-
-                DetectedPlayerOverlay.Opacity = Dictionary.sliderSettings["Opacity"];
-
-                DetectedPlayerOverlay.DetectedPlayerFocus.Opacity = 1;
-                DetectedPlayerOverlay.DetectedPlayerFocus.Margin = new Thickness(
-                    centerX - (LastDetectionBox.Width / 2.0), centerY, 0, 0);
-                DetectedPlayerOverlay.DetectedPlayerFocus.Width = LastDetectionBox.Width;
-                DetectedPlayerOverlay.DetectedPlayerFocus.Height = LastDetectionBox.Height;
+                finally
+                {
+                    Volatile.Write(ref _overlayDispatchPending, 0);
+                }
             });
+            }
+            catch
+            {
+                // Dispatcher rejected the work (shutdown in progress, etc). Release the gate
+                // so the next caller isn't permanently blocked.
+                Volatile.Write(ref _overlayDispatchPending, 0);
+                throw;
+            }
         }
 
         private void CalculateCoordinates(DetectedPlayerWindow DetectedPlayerOverlay, Prediction closestPrediction, float scaleX, float scaleY)
@@ -754,9 +964,14 @@ namespace Aimmy2.AILogic
 
             if (Dictionary.toggleState["Show Detected Player"] && Dictionary.DetectedPlayerOverlay != null)
             {
-                using (Benchmark("UpdateOverlay"))
+                // Rate-limit overlay redraws to ~60 Hz — no point updating faster than the monitor
+                if (_overlayUpdateStopwatch.Elapsed.TotalMilliseconds >= OVERLAY_UPDATE_INTERVAL_MS)
                 {
-                    UpdateOverlay(DetectedPlayerOverlay!, closestPrediction);
+                    _overlayUpdateStopwatch.Restart();
+                    using (Benchmark("UpdateOverlay"))
+                    {
+                        UpdateOverlay(DetectedPlayerOverlay!, closestPrediction);
+                    }
                 }
                 if (!Dictionary.toggleState["Aim Assist"]) return;
             }
@@ -817,8 +1032,8 @@ namespace Aimmy2.AILogic
         {
             if (Dictionary.toggleState["Aim Assist"] &&
                 (Dictionary.toggleState["Constant AI Tracking"] ||
-                 Dictionary.toggleState["Aim Assist"] && InputBindingManager.IsHoldingBinding("Aim Keybind") ||
-                 Dictionary.toggleState["Aim Assist"] && InputBindingManager.IsHoldingBinding("Second Aim Keybind")))
+                 InputBindingManager.IsHoldingBinding("Aim Keybind") ||
+                 InputBindingManager.IsHoldingBinding("Second Aim Keybind")))
             {
                 if (Dictionary.toggleState["Predictions"])
                 {
@@ -875,11 +1090,8 @@ namespace Aimmy2.AILogic
             }
         }
 
-        private async Task<Prediction?> GetClosestPrediction(bool useMousePosition = true)
+        private Prediction? GetClosestPrediction()
         {
-            //whats these variables for? - taylor 
-            //int adjustedTargetX, adjustedTargetY;
-
             if (Dictionary.dropdownState["Detection Area Type"] == "Closest to Mouse")
             {
                 var mousePos = WinAPICaller.GetCursorPosition();
@@ -935,7 +1147,6 @@ namespace Aimmy2.AILogic
                 }
 
                 // Reuse tensor and inputs - recreate if size changed
-                /// this needs to be revised !!!!! - taylor
                 if (_reusableTensor == null || _reusableTensor.Dimensions[2] != IMAGE_SIZE)
                 {
                     _reusableTensor = new DenseTensor<float>(inputArray, new int[] { 1, 3, IMAGE_SIZE, IMAGE_SIZE });
@@ -968,7 +1179,6 @@ namespace Aimmy2.AILogic
                 float fovMinY = (IMAGE_SIZE - FovSize) / 2.0f;
                 float fovMaxY = (IMAGE_SIZE + FovSize) / 2.0f;
 
-                //List<double[]> KDpoints;
                 List<Prediction> KDPredictions;
                 using (Benchmark("PrepareKDTreeData"))
                 {
@@ -981,14 +1191,16 @@ namespace Aimmy2.AILogic
                     return null;
                 }
 
-                //kdtree was replaced with linear search
+                // NMS: remove overlapping detections of the same target
+                using (Benchmark("NMS"))
+                {
+                    KDPredictions = ApplyNMS(KDPredictions);
+                }
+
                 Prediction? bestCandidate = null;
                 double bestDistSq = double.MaxValue;
                 double center = IMAGE_SIZE / 2.0;
 
-                // TODO: Optimize this linear search further if needed
-                // TODO: Consider updating KD-Tree and adding options to switch from linear to kd.
-                // we can honestly replacing linear search by letting sticky aim handle the search
                 using (Benchmark("LinearSearch"))
                 {
                     foreach (var p in KDPredictions)
@@ -1013,8 +1225,9 @@ namespace Aimmy2.AILogic
             }
             finally
             {
-                // Always dispose the cloned frame to prevent memory leaks
-                frame.Dispose();
+                // The frame is a borrowed reference to a persistent buffer inside CaptureManager
+                // (directXBitmap or screenCaptureBitmap). Do NOT dispose it — the next ScreenGrab
+                // call will overwrite the buffer in place. SaveFrame clones internally for I/O.
                 results?.Dispose();
             }
         }
@@ -1036,9 +1249,12 @@ namespace Aimmy2.AILogic
 
             _consecutiveFramesWithoutTarget = 0;
 
-            // Screen center (where user is aiming)
-            float screenCenterX = IMAGE_SIZE / 2f;
-            float screenCenterY = IMAGE_SIZE / 2f;
+            // Crosshair sits at the center of the detection box. Candidates carry CenterXTranslated/Y
+            // as image-space ratios (0..1), so multiplying by IMAGE_SIZE gives image-space pixels
+            // comparable against IMAGE_SIZE/2. Earlier this compared against candidate.ScreenCenterX
+            // (absolute screen coords) and silently picked whichever candidate was closest to (0,0)
+            // in image-space — almost always the wrong one.
+            float imgCenter = IMAGE_SIZE / 2f;
 
             // STEP 1: Find what the user is aiming at (closest to crosshair)
             Prediction? aimTarget = null;
@@ -1046,7 +1262,9 @@ namespace Aimmy2.AILogic
 
             foreach (var candidate in KDPredictions)
             {
-                float distSq = GetDistanceSq(candidate.ScreenCenterX, candidate.ScreenCenterY, screenCenterX, screenCenterY);
+                float candX = candidate.CenterXTranslated * IMAGE_SIZE;
+                float candY = candidate.CenterYTranslated * IMAGE_SIZE;
+                float distSq = GetDistanceSq(candX, candY, imgCenter, imgCenter);
                 if (distSq < nearestToCrosshairDistSq)
                 {
                     nearestToCrosshairDistSq = distSq;
@@ -1092,7 +1310,6 @@ namespace Aimmy2.AILogic
                 // User is still aiming at current target - update and continue
                 _framesWithoutMatch = 0;
                 UpdateVelocity(aimTarget, sizeFactor);
-                _targetLockScore = Math.Min(MAX_LOCK_SCORE, _targetLockScore + LOCK_SCORE_GAIN);
                 _currentTarget = aimTarget;
                 return aimTarget;
             }
@@ -1105,7 +1322,7 @@ namespace Aimmy2.AILogic
             float stickyThreshold = (float)Dictionary.sliderSettings["Sticky Aim Threshold"];
             bool aimTargetVeryCentered = nearestToCrosshairDistSq < (stickyThreshold * stickyThreshold * 0.25f);
 
-            if (aimTargetVeryCentered || _framesWithoutMatch >= 3)
+            if (aimTargetVeryCentered || _framesWithoutMatch >= MAX_FRAMES_WITHOUT_TARGET)
             {
                 // User has clearly moved to new target - switch
                 return AcquireNewTarget(aimTarget);
@@ -1141,9 +1358,6 @@ namespace Aimmy2.AILogic
         {
             if (_currentTarget != null && ++_consecutiveFramesWithoutTarget <= MAX_FRAMES_WITHOUT_TARGET)
             {
-                // Decay lock score during grace period
-                _targetLockScore *= LOCK_SCORE_DECAY;
-
                 // Return predicted position instead of stale position
                 var predicted = new Prediction
                 {
@@ -1167,7 +1381,6 @@ namespace Aimmy2.AILogic
         {
             _lastTargetVelocityX = 0f;
             _lastTargetVelocityY = 0f;
-            _targetLockScore = LOCK_SCORE_GAIN; // Start with some lock score
             _framesWithoutMatch = 0;
             _currentTarget = target;
             return target;
@@ -1197,7 +1410,6 @@ namespace Aimmy2.AILogic
             _framesWithoutMatch = 0;
             _lastTargetVelocityX = 0f;
             _lastTargetVelocityY = 0f;
-            _targetLockScore = 0f;
         }
 
         private void UpdateDetectionBox(Prediction target, Rectangle detectionBox)
@@ -1210,7 +1422,7 @@ namespace Aimmy2.AILogic
             CenterXTranslated = target.CenterXTranslated;
             CenterYTranslated = target.CenterYTranslated;
         }
-        // is it really kdtreedata though....
+
         private List<Prediction> PrepareKDTreeData(
             Tensor<float> outputTensor,
             Rectangle detectionBox,
@@ -1220,11 +1432,98 @@ namespace Aimmy2.AILogic
             string selectedClass = Dictionary.dropdownState["Target Class"];
             int selectedClassId = selectedClass == "Best Confidence" ? -1 : _modelClasses.FirstOrDefault(c => c.Value == selectedClass).Key;
 
-            // we dont use kdpoints anymore because we replaced the kd-tree with a linear search
-            //var KDpoints = new List<double[]>(NUM_DETECTIONS); // Pre-allocate with estimated capacity
-            var KDpredictions = new List<Prediction>(NUM_DETECTIONS);
+            var preds = _reusableKDPredictions;
+            preds.Clear();
 
-            for (int i = 0; i < NUM_DETECTIONS; i++)
+            // Fast path: grab the flat backing buffer and index by stride. The Tensor<T> indexer
+            // is virtual + multi-dim bounds-checked at ~15-25ns/cell × NUM_DETECTIONS × 4-5 reads
+            // — about 0.5-1.0ms/frame of overhead just on indexing. Reading via Span eliminates it.
+            // Layout: [1, 4 + NUM_CLASSES, NUM_DETECTIONS] row-major → channel c, detection i =
+            // span[c * stride + i].
+            int stride = NUM_DETECTIONS;
+            float imgSize = IMAGE_SIZE;
+
+            if (outputTensor is DenseTensor<float> dense)
+            {
+                ReadOnlySpan<float> span = dense.Buffer.Span;
+
+                // Defensive: a model with mismatched class metadata or unusual output layout
+                // could produce a buffer smaller than (4 + NUM_CLASSES) * stride. Indexing past
+                // that throws IndexOutOfRangeException, which the AI loop classifies as a
+                // generic failure (not OnnxRuntimeException) and would burn through the failure
+                // budget before disabling. Fail fast with a clear message instead.
+                int expectedLen = (4 + NUM_CLASSES) * stride;
+                if (span.Length < expectedLen)
+                {
+                    Log(LogLevel.Error,
+                        $"Model output tensor too small: got {span.Length} floats, expected {expectedLen} for {NUM_CLASSES} classes × {stride} detections. Check model class metadata.",
+                        true, 5000);
+                    return preds; // empty list
+                }
+
+                for (int i = 0; i < stride; i++)
+                {
+                    float x_center = span[i];
+                    float y_center = span[stride + i];
+                    float width   = span[2 * stride + i];
+                    float height  = span[3 * stride + i];
+
+                    int bestClassId = 0;
+                    float bestConfidence;
+
+                    if (NUM_CLASSES == 1)
+                    {
+                        bestConfidence = span[4 * stride + i];
+                    }
+                    else if (selectedClassId == -1)
+                    {
+                        bestConfidence = 0f;
+                        for (int classId = 0; classId < NUM_CLASSES; classId++)
+                        {
+                            float classConfidence = span[(4 + classId) * stride + i];
+                            if (classConfidence > bestConfidence)
+                            {
+                                bestConfidence = classConfidence;
+                                bestClassId = classId;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        bestConfidence = span[(4 + selectedClassId) * stride + i];
+                        bestClassId = selectedClassId;
+                    }
+
+                    if (bestConfidence < minConfidence) continue;
+
+                    float halfW = width * 0.5f;
+                    float halfH = height * 0.5f;
+                    float x_min = x_center - halfW;
+                    float y_min = y_center - halfH;
+                    float x_max = x_center + halfW;
+                    float y_max = y_center + halfH;
+
+                    if (x_min < fovMinX || x_max > fovMaxX || y_min < fovMinY || y_max > fovMaxY) continue;
+
+                    preds.Add(new Prediction
+                    {
+                        Rectangle = new RectangleF(x_min, y_min, width, height),
+                        Confidence = bestConfidence,
+                        ClassId = bestClassId,
+                        ClassName = _modelClasses.GetValueOrDefault(bestClassId, $"Class_{bestClassId}"),
+                        CenterXTranslated = x_center / imgSize,
+                        CenterYTranslated = y_center / imgSize,
+                        ScreenCenterX = detectionBox.Left + x_center,
+                        ScreenCenterY = detectionBox.Top + y_center
+                    });
+                }
+
+                return preds;
+            }
+
+            // Fallback for unexpected non-dense tensor types — keeps behavior correct at the cost
+            // of the per-cell indexer overhead. Should not fire for ONNX Runtime inference outputs.
+            for (int i = 0; i < stride; i++)
             {
                 float x_center = outputTensor[0, 0, i];
                 float y_center = outputTensor[0, 1, i];
@@ -1238,25 +1537,22 @@ namespace Aimmy2.AILogic
                 {
                     bestConfidence = outputTensor[0, 4, i];
                 }
-                else
+                else if (selectedClassId == -1)
                 {
-                    if (selectedClassId == -1)
+                    for (int classId = 0; classId < NUM_CLASSES; classId++)
                     {
-                        for (int classId = 0; classId < NUM_CLASSES; classId++)
+                        float classConfidence = outputTensor[0, 4 + classId, i];
+                        if (classConfidence > bestConfidence)
                         {
-                            float classConfidence = outputTensor[0, 4 + classId, i];
-                            if (classConfidence > bestConfidence)
-                            {
-                                bestConfidence = classConfidence;
-                                bestClassId = classId;
-                            }
+                            bestConfidence = classConfidence;
+                            bestClassId = classId;
                         }
                     }
-                    else
-                    {
-                        bestConfidence = outputTensor[0, 4 + selectedClassId, i];
-                        bestClassId = selectedClassId;
-                    }
+                }
+                else
+                {
+                    bestConfidence = outputTensor[0, 4 + selectedClassId, i];
+                    bestClassId = selectedClassId;
                 }
 
                 if (bestConfidence < minConfidence) continue;
@@ -1268,24 +1564,64 @@ namespace Aimmy2.AILogic
 
                 if (x_min < fovMinX || x_max > fovMaxX || y_min < fovMinY || y_max > fovMaxY) continue;
 
-                RectangleF rect = new(x_min, y_min, width, height);
-                Prediction prediction = new()
+                preds.Add(new Prediction
                 {
-                    Rectangle = rect,
+                    Rectangle = new RectangleF(x_min, y_min, width, height),
                     Confidence = bestConfidence,
                     ClassId = bestClassId,
                     ClassName = _modelClasses.GetValueOrDefault(bestClassId, $"Class_{bestClassId}"),
-                    CenterXTranslated = x_center / IMAGE_SIZE,
-                    CenterYTranslated = y_center / IMAGE_SIZE,
+                    CenterXTranslated = x_center / imgSize,
+                    CenterYTranslated = y_center / imgSize,
                     ScreenCenterX = detectionBox.Left + x_center,
                     ScreenCenterY = detectionBox.Top + y_center
-                };
-
-                //KDpoints.Add(new double[] { x_center, y_center });
-                KDpredictions.Add(prediction);
+                });
             }
 
-            return KDpredictions;
+            return preds;
+        }
+
+        /// <summary>
+        /// Greedy per-class Non-Maximum Suppression: sorts by confidence and removes overlapping
+        /// boxes that share the same ClassId (IoU > threshold). Boxes of different classes are
+        /// never suppressed against each other, so multi-class models don't lose a lower-confidence
+        /// target just because a higher-confidence detection of a different class overlaps it.
+        /// </summary>
+        private static List<Prediction> ApplyNMS(List<Prediction> predictions, float iouThreshold = 0.45f)
+        {
+            if (predictions.Count <= 1) return predictions;
+
+            predictions.Sort((a, b) => b.Confidence.CompareTo(a.Confidence));
+            var suppressed = new bool[predictions.Count];
+            var result = new List<Prediction>(predictions.Count);
+
+            for (int i = 0; i < predictions.Count; i++)
+            {
+                if (suppressed[i]) continue;
+                result.Add(predictions[i]);
+                for (int j = i + 1; j < predictions.Count; j++)
+                {
+                    if (suppressed[j]) continue;
+                    if (predictions[i].ClassId != predictions[j].ClassId) continue;
+                    if (ComputeIoU(predictions[i].Rectangle, predictions[j].Rectangle) > iouThreshold)
+                        suppressed[j] = true;
+                }
+            }
+            return result;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static float ComputeIoU(RectangleF a, RectangleF b)
+        {
+            float interLeft   = Math.Max(a.Left,   b.Left);
+            float interTop    = Math.Max(a.Top,    b.Top);
+            float interRight  = Math.Min(a.Right,  b.Right);
+            float interBottom = Math.Min(a.Bottom, b.Bottom);
+
+            if (interRight <= interLeft || interBottom <= interTop) return 0f;
+
+            float interArea = (interRight - interLeft) * (interBottom - interTop);
+            float unionArea = a.Width * a.Height + b.Width * b.Height - interArea;
+            return unionArea <= 0f ? 0f : interArea / unionArea;
         }
 
         #endregion AI Loop Functions
@@ -1319,8 +1655,14 @@ namespace Aimmy2.AILogic
                 string uuid = Guid.NewGuid().ToString();
                 string imagePath = Path.Combine("bin", "images", $"{uuid}.jpg");
 
-                // Save synchronously to avoid "Object is currently in use elsewhere" error
-                frame.Save(imagePath, ImageFormat.Jpeg);
+                // Clone so disk-encoder I/O (which can take 5-15ms for a JPEG) operates on a
+                // private copy. The caller's `frame` is a borrowed reference to CaptureManager's
+                // persistent buffer; without the clone, a concurrent display change or
+                // method-switch could dispose the source bitmap mid-Save.
+                using (Bitmap snapshot = (Bitmap)frame.Clone())
+                {
+                    snapshot.Save(imagePath, ImageFormat.Jpeg);
+                }
 
                 if (Dictionary.toggleState["Auto Label Data"] && DoLabel != null)
                 {
@@ -1350,13 +1692,9 @@ namespace Aimmy2.AILogic
 
         public void Dispose()
         {
-            // Signal that we're shutting down
-            lock (_sizeLock)
-            {
-                _sizeChangePending = true;
-            }
-
-            // Stop the loop
+            // Stop the loop. The flag is volatile; the dedicated thread's while-check picks it up
+            // on the next iteration. Don't touch _sizeChangePending here — _pendingImageSize may
+            // be 0 (never set by the user), and applying it would crash with array length 0.
             _isAiLoopRunning = false;
             if (_aiLoopThread != null && _aiLoopThread.IsAlive)
             {
@@ -1378,18 +1716,6 @@ namespace Aimmy2.AILogic
             _reusableInputs = null;
             _onnxModel?.Dispose();
             _modeloptions?.Dispose();
-            _bitmapBuffer = null;
         }
-    }
-    public class Prediction
-    {
-        public RectangleF Rectangle { get; set; }
-        public float Confidence { get; set; }
-        public int ClassId { get; set; } = 0;
-        public string ClassName { get; set; } = "Enemy";
-        public float CenterXTranslated { get; set; }
-        public float CenterYTranslated { get; set; }
-        public float ScreenCenterX { get; set; }  // Absolute screen position
-        public float ScreenCenterY { get; set; }
     }
 }

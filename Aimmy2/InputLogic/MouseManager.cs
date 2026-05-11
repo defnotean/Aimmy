@@ -11,8 +11,6 @@ namespace InputLogic
 {
     internal class MouseManager
     {
-        private static readonly double ScreenWidth = WinAPICaller.ScreenWidth;
-        private static readonly double ScreenHeight = WinAPICaller.ScreenHeight;
 
         private static DateTime LastClickTime = DateTime.MinValue;
         private static bool isSpraying = false;
@@ -142,13 +140,15 @@ namespace InputLogic
 
         public static void MoveCrosshair(int detectedX, int detectedY)
         {
-            int halfScreenWidth = (int)ScreenWidth / 2;
-            int halfScreenHeight = (int)ScreenHeight / 2;
+            double screenWidth = WinAPICaller.ScreenWidth;
+            double screenHeight = WinAPICaller.ScreenHeight;
+            int halfScreenWidth = (int)screenWidth / 2;
+            int halfScreenHeight = (int)screenHeight / 2;
 
             int targetX = detectedX - halfScreenWidth;
             int targetY = detectedY - halfScreenHeight;
 
-            double aspectRatioCorrection = ScreenWidth / ScreenHeight;
+            double aspectRatioCorrection = screenWidth / screenHeight;
 
             int MouseJitter = (int)Dictionary.sliderSettings["Mouse Jitter"];
             int jitterX = MouseRandom.Next(-MouseJitter, MouseJitter);
